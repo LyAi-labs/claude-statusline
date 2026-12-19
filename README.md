@@ -65,4 +65,4 @@ Found a problem? Report it privately from the **Security** tab (Report a vulnera
 
 ## License
 
-MIT
+MIT. Independent community project, not affiliated with Anthropic.
