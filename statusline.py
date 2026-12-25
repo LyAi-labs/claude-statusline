@@ -12,6 +12,8 @@ Config (optional): $CLAUDE_STATUSLINE_CONFIG or ~/.config/claude-statusline/conf
     "default_role": "",                          # role for labels not in "roles"
     "highlight":    ["NAME"],                    # labels drawn in the red/white "alert" capsule
     "device_command": "",                        # argv; gets an output path, writes {"eq": "...", "online": true}
+    "highlight_badge": "!",                      # badge before a highlighted label: 1-2 characters, or "swiss" for the flag
+    "extra_keys": [],                            # more hints: [{"icon": "📞", "key": "Alt+L", "label": "Call", "hide_on": ["phone"]}]
     "keys": true,                                # show Alt+V / Alt+R hints when a device is online
     "export_rate_limits": true                   # write rate_limits for other tools (0600, private dir)
   }
@@ -28,7 +30,7 @@ from pathlib import Path
 
 # ── config & private state dir ───────────────────────────────────────────────
 DEFAULT = {"labels": {}, "labels_exact": {}, "roles": {}, "default_role": "", "highlight": [],
-           "device_command": "", "keys": True, "export_rate_limits": True}
+           "highlight_badge": "!", "extra_keys": [], "device_command": "", "keys": True, "export_rate_limits": True}
 
 
 def load_config() -> dict:
@@ -88,27 +90,15 @@ def context(data: dict):
 
 
 def account(data: dict, sd: Path):
-    """[accountUuid, email] of THIS session, pinned the first time the session is seen
-    (a later /login elsewhere rewrites .claude.json)."""
-    mapf = sd / "session-account.json"
-    try:
-        m = json.loads(mapf.read_text())
-    except (OSError, ValueError):
-        m = {}
-    sid = str(data.get("session_id") or "")
-    if sid in m:
-        return m[sid]
+    """[accountUuid, email] of THIS process: read every refresh from the .claude.json of its
+    CLAUDE_CONFIG_DIR (each account has its own dir, so a /login or a rotation is seen at once)."""
     d = os.environ.get("CLAUDE_CONFIG_DIR")
     f = Path(d) / ".claude.json" if d else Path.home() / ".claude.json"
     try:
         a = json.loads(f.read_text()).get("oauthAccount") or {}
-        acc = [a.get("accountUuid") or "unknown", a.get("emailAddress") or "?"]
+        return [a.get("accountUuid") or "unknown", a.get("emailAddress") or "?"]
     except (OSError, ValueError):
-        acc = ["unknown", "?"]
-    if sid:
-        m[sid] = acc
-        write_private(mapf, json.dumps(dict(list(m.items())[-200:])))
-    return acc
+        return ["unknown", "?"]
 
 
 def export_rate_limits(data: dict, sd: Path) -> None:
@@ -117,7 +107,7 @@ def export_rate_limits(data: dict, sd: Path) -> None:
     if not isinstance(rl, dict) or not rl:
         return
     uuid, email = account(data, sd)
-    if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", str(uuid)):
+    if uuid == "unknown" or email == "?" or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", str(uuid)):
         return
     write_private(sd / f"ratelimits-{uuid}.json",
                   json.dumps({"rate_limits": rl, "ts": time.time(), "email": email, "session_id": data.get("session_id")}))
@@ -195,12 +185,35 @@ def grad(txt, a, b, phase=0.0):
 def cap(body, c): return R + fg(c) + "" + bg(c) + body + R + fg(c) + "" + R
 
 
+def badge(kind) -> str:
+    """Red badge before a highlighted label. #d70000 is exact in the 256-colour palette, so it stays red
+    in terminals without 24-bit colour. "swiss" draws the cross with block elements, 3 cells wide."""
+    on = bg("#d70000") + fg("#ffffff")
+    if kind == "swiss":
+        return on + "\U0001fb07█\U0001fb03" + R
+    return on + B + f" {clean(kind)[:2] or '!'} " + R
+
+
+def extra_keys(cfg: dict, eq: str) -> list:
+    """Valid (icon, key, label) hints from the config, minus those hidden on this device."""
+    items = cfg.get("extra_keys")
+    out = []
+    for k in items if isinstance(items, list) else []:
+        if not isinstance(k, dict) or not k.get("key"):
+            continue
+        hide = k.get("hide_on")
+        if isinstance(hide, list) and eq in hide:
+            continue
+        out.append((clean(k.get("icon"))[:2], clean(k["key"])[:12], clean(k.get("label"))[:16]))
+    return out[:4]
+
+
 def render(d: dict) -> str:
     phase, blink = (time.time() / 6) % 2, int(time.time() / 2) % 2 == 0
     name = clean(d["label"])
     if d["highlight"]:
-        who = (bg("#ff0a3c") + fg("#ffffff") + B + " ╋ " + R + " " + fg("#ffffff") + "" + bg("#ffffff")
-               + fg("#ff0a3c") + B + f" {name} " + R + fg("#ffffff") + "" + R)
+        who = (badge(d["badge"]) + " " + fg("#ffffff") + "" + bg("#ffffff")
+               + fg("#d70000") + B + f" {name} " + R + fg("#ffffff") + "" + R)
     else:
         c = "#0e2a33"
         role = (fg("#4b5563") + " • " + IT + grad(clean(d["role"]), "#c084fc", "#f0abfc") + R + bg(c)) if d["role"] else ""
@@ -233,6 +246,8 @@ def render(d: dict) -> str:
                     return cap(bg(c) + ico + " " + fg("#ffffff") + B + k + R + bg(c) + " " + UL + ulc(c1) + grad(txt, c1, c2) + R + bg(c), c)
                 out += ("  " + key("📎", "Alt+V", "Files", "#a5b4fc", "#e0e7ff", "#1e1b4b")
                         + "  " + key("🎙", "Alt+R", "Voice", "#f472b6", "#fda4af", "#3b0d1f"))
+                for ico, k, txt in d["extra_keys"]:
+                    out += "  " + key(ico, k, txt, "#34d399", "#a7f3d0", "#052e16")
         else:
             c = "#7f1d1d"
             out += "  " + cap(bg(c) + fg("#ffffff") + B + "✕ " + dev["eq"] + " offline", c)
@@ -262,11 +277,12 @@ def main() -> int:
         except OSError:
             pass
     name = label(data, cfg)
+    dev = device(cfg, sd) if sd else None
     print(render({
         "label": name, "role": "" if name in cfg["highlight"] else cfg["roles"].get(name, cfg["default_role"]), "highlight": name in cfg["highlight"],
         "ctx": context(data),
         "folder": Path((data.get("workspace") or {}).get("current_dir") or data.get("cwd") or "").name,
-        "device": device(cfg, sd) if sd else None, "keys": bool(cfg.get("keys", True)),
+        "device": dev, "badge": cfg.get("highlight_badge"), "extra_keys": extra_keys(cfg, dev["eq"]) if dev else [], "keys": bool(cfg.get("keys", True)),
         "agents": live_subagents(data.get("transcript_path") or ""),
     }))
     return 0
